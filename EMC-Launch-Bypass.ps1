@@ -1,9 +1,16 @@
-﻿#requires -Version 5.1
+#requires -Version 5.1
 [CmdletBinding()]
 param(
+    [ValidateSet('Main', 'Check', 'Prepare')]
+    [string]$Mode = 'Main',
     [switch]$Offline
 )
 
+if ($Mode -eq 'Check') {
+# Internal checker. Inputs: ELB_ROOT and ELB_RESULT environment variables.
+$ErrorActionPreference='Stop'; if (-not (Get-Command -Name Get-FileHash -ErrorAction SilentlyContinue)) { function Get-FileHash { param([Parameter(Mandatory=$true)][string]$LiteralPath,[Parameter(Mandatory=$true)][ValidateSet('SHA1','SHA256','SHA512')][string]$Algorithm); $stream=$null; $hasher=$null; try { $algorithmName=$Algorithm.ToUpperInvariant(); if($algorithmName -eq 'SHA1'){$hasher=[System.Security.Cryptography.SHA1]::Create()} elseif($algorithmName -eq 'SHA256'){$hasher=[System.Security.Cryptography.SHA256]::Create()} elseif($algorithmName -eq 'SHA512'){$hasher=[System.Security.Cryptography.SHA512]::Create()} else {throw ('Unsupported hash algorithm: '+$Algorithm)}; $stream=[System.IO.File]::OpenRead($LiteralPath); $hashBytes=$hasher.ComputeHash($stream); return [pscustomobject]@{Algorithm=$Algorithm;Hash=[BitConverter]::ToString($hashBytes).Replace('-','');Path=$LiteralPath} } finally { if($null -ne $stream){$stream.Dispose()}; if($null -ne $hasher){$hasher.Dispose()} } } }; Add-Type -AssemblyName System.IO.Compression.FileSystem; function Test-LinkExcluded($link,$keywords){$parts=@();if($link.Label){$parts+=([string]$link.Label)};if($link.Id){$parts+=([string]$link.Id)};try{$u=[uri]$link.Url;$segs=@($u.AbsolutePath.Trim('/') -split '/'|Where-Object{$_ -ne ''});$slug='';if($u.DnsSafeHost -in @('modrinth.com','www.modrinth.com')){if($segs.Count -ge 2 -and $segs[0] -in @('mod','plugin')){$slug=[uri]::UnescapeDataString($segs[1])}}elseif($u.DnsSafeHost -in @('curseforge.com','www.curseforge.com','minecraft.curseforge.com')){if($segs.Count -ge 3 -and $segs[0] -eq 'minecraft' -and $segs[1] -eq 'mc-mods'){$slug=[uri]::UnescapeDataString($segs[2])}};if($slug){$parts+=$slug}}catch{};foreach($kwv in $keywords){$kw=[string]$kwv;if(!$kw){continue};foreach($partv in $parts){$part=[string]$partv;if($part -and $part.IndexOf($kw,[System.StringComparison]::OrdinalIgnoreCase) -ge 0){return $true}}};return $false}; try { $root=$env:ELB_ROOT; $cfgPath=Join-Path $root 'config.cfg'; if(!(Test-Path -LiteralPath $cfgPath -PathType Leaf)){throw 'config.cfg not found'}; $sec=''; $inside=$false; $gameV=''; $targetName='';  $launcherV=''; $cooldown=3600.0; $show='true'; $mc='26.3'; $loader='fabric'; $pre='false'; $excludeValue=''; $links=@(); foreach($raw in [IO.File]::ReadAllLines($cfgPath,[Text.Encoding]::UTF8)){ $t=$raw.Trim(); if($t -match '^\[([^\]]+)\]$'){ if($inside){throw 'ModLinks block is not closed'}; $sec=$Matches[1]; continue }; if(!$t -or $t.StartsWith('#') -or $t.StartsWith(';')){continue}; if($sec -in @('ModLinks','ClientModLinks')){ if($t -eq '>'){if($inside){throw ('Nested '+$sec+' block')};$inside=$true;continue}; if($t -eq '<'){if(!$inside){throw ('Unexpected '+$sec+' terminator')};$inside=$false;continue}; if($inside){ if($t -match '^([A-Za-z0-9_.-]+)\s+([^:\s]+)\s*:\s*(https://\S+)$'){$links += [pscustomobject]@{Id='';Label=$Matches[1];Version=$Matches[2];Url=$Matches[3];Type=$sec}} elseif($t -match '^([A-Za-z0-9_.-]+)\s*:\s*(https://\S+)$'){$links += [pscustomobject]@{Id='';Label=$Matches[1];Version='';Url=$Matches[2];Type=$sec}} elseif($t -match '^https://\S+$'){$links += [pscustomobject]@{Id='';Label='';Version='';Url=$t;Type=$sec}} else {throw ('Invalid '+$sec+' entry: '+$t)}; continue } }; if($sec -eq 'Paths'){if($t -match '^GameDirectory\s*=\s*(.*)$'){$gameV=$Matches[1].Trim()};if($t -match '^TargetModsFolderName\s*=\s*(.*)$'){$targetName=$Matches[1].Trim()};if($t -match '^LauncherExecutable\s*=\s*(.*)$'){$launcherV=$Matches[1].Trim()}}; if($sec -eq 'Downloads'){if($t -match '^MinecraftVersion\s*=\s*(.*)$'){$mc=$Matches[1].Trim()};if($t -match '^ModLoader\s*=\s*(.*)$'){$loader=$Matches[1].Trim()};if($t -match '^AllowPrerelease\s*=\s*(.*)$'){$pre=$Matches[1].Trim().ToLowerInvariant()}}; if($sec -eq 'ModFilters'){if($t -match '^ExcludeKeywords\s*=\s*(.*)$'){$excludeValue=$Matches[1].Trim()}}; if($sec -eq 'Options'){if($t -match '^UpdateCheckCooldown\s*=\s*(.*)$'){$cooldown=[double]::Parse($Matches[1],[Globalization.CultureInfo]::InvariantCulture)};if($t -match '^ShowRecommendations\s*=\s*(.*)$'){$show=$Matches[1].Trim().ToLowerInvariant()}} }; if($inside){throw 'ModLinks block is not closed'}; $excludeKeywords=@($excludeValue -split ','|ForEach-Object{$_.Trim()}|Where-Object{$_});$links=@($links|Where-Object{-not (Test-LinkExcluded $_ $excludeKeywords)});$duplicateUrls=@($links|Group-Object{$_.Url.TrimEnd('/')}|Where-Object{$_.Count -gt 1});if($duplicateUrls.Count -gt 0){throw ('Duplicate project links across link blocks: '+(($duplicateUrls|ForEach-Object{$_.Name}) -join ', '))};$explicitIds=@($links|Where-Object{$_.Id}|ForEach-Object{$_.Id});$duplicateIds=@($explicitIds|Group-Object|Where-Object{$_.Count -gt 1});if($duplicateIds.Count -gt 0){throw ('Duplicate Fabric mod IDs across link blocks: '+(($duplicateIds|ForEach-Object{$_.Name}) -join ', '))};if(!$gameV -or !$targetName){throw 'GameDirectory or TargetModsFolderName is missing'};if($targetName -match '[\\/:]' -or $targetName -in @('.','..')){throw 'Invalid TargetModsFolderName'};if($loader -ine 'fabric'){throw 'Only Fabric is supported'};if($pre -notin @('true','false') -or $show -notin @('true','false')){throw 'Boolean config value must be true or false'};if($cooldown -lt 0 -or [double]::IsNaN($cooldown) -or [double]::IsInfinity($cooldown)){throw 'UpdateCheckCooldown must be 0 or a positive number'}; $game=[IO.Path]::GetFullPath([Environment]::ExpandEnvironmentVariables($gameV));$target=Join-Path $game $targetName;$source=Join-Path $game 'mods';if(!(Test-Path -LiteralPath $source -PathType Container)){throw ('Source mods folder not found: '+$source)};$launcher='-';if($launcherV){$launcher=[Environment]::ExpandEnvironmentVariables($launcherV);if(![IO.Path]::IsPathRooted($launcher)){$launcher=Join-Path $root $launcher};$launcher=[IO.Path]::GetFullPath($launcher);if(!(Test-Path -LiteralPath $launcher -PathType Leaf)){throw ('LauncherExecutable not found: '+$launcher)}}; function Get-Mods($d){$r=@();if(!(Test-Path -LiteralPath $d -PathType Container)){return $r};foreach($f in Get-ChildItem -LiteralPath $d -File -Recurse -Filter '*.jar' -Force){$z=$null;$s=$null;$rd=$null;try{$z=[IO.Compression.ZipFile]::OpenRead($f.FullName);$e=$z.GetEntry('fabric.mod.json');if($e){$s=$e.Open();$rd=New-Object IO.StreamReader($s);$m=ConvertFrom-Json -InputObject $rd.ReadToEnd() -ErrorAction Stop;if($m.id -and $m.version){$r += [pscustomobject]@{Id=[string]$m.id;Version=[string]$m.version}}}}catch{}finally{if($rd){$rd.Dispose()}elseif($s){$s.Dispose()};if($z){$z.Dispose()}}};return $r}; function Hash-Text($v){$h=[Security.Cryptography.SHA256]::Create();try{return [BitConverter]::ToString($h.ComputeHash([Text.Encoding]::UTF8.GetBytes($v))).Replace('-','').ToLowerInvariant()}finally{$h.Dispose()}};function Get-PreparationConfigHash($p){$text=[Text.UTF8Encoding]::new($false).GetString([IO.File]::ReadAllBytes($p));$ev=[Text.RegularExpressions.MatchEvaluator]{param($m);$body=[regex]::Replace($m.Groups[2].Value,'(?im)^[ \t]*JavaArguments[ \t]*=[^\r\n]*(?:\r?\n|$)','');return ($m.Groups[1].Value+$body)};$norm=[regex]::Replace($text,'(?ims)(^\[Options\][ \t]*\r?\n)(.*?)(?=^\[|\z)',$ev);return (Hash-Text $norm)}; $resolved=@();$manual=Join-Path $root 'Mods';$newCache=Join-Path $manual '.download-cache';$cache=$newCache;$legacyCache=Join-Path $root 'DownloadedMods';$legacyCacheManaged=(Test-Path -LiteralPath (Join-Path $legacyCache '.emc-bypass-downloads-managed') -PathType Leaf) -and (Test-Path -LiteralPath (Join-Path $legacyCache '.emc-download-manifest.json') -PathType Leaf);if(!(Test-Path -LiteralPath $newCache -PathType Container) -and $legacyCacheManaged){$cache=$legacyCache};$cacheOk=($links.Count -eq 0);if($links.Count -gt 0){$mp=Join-Path $cache '.emc-download-manifest.json';$mk=Join-Path $cache '.emc-bypass-downloads-managed';if((Test-Path -LiteralPath $mp -PathType Leaf) -and (Test-Path -LiteralPath $mk -PathType Leaf)){try{$man=Get-Content -LiteralPath $mp -Raw -Encoding UTF8|ConvertFrom-Json -ErrorAction Stop;$ml=@($man.Links);$mf=@($man.Files);$cacheOk=([int]$man.Schema -eq 2 -and [string]$man.MinecraftVersion -ceq $mc -and [string]$man.ModLoader -ieq $loader -and [bool]$man.AllowPrerelease -eq ($pre -eq 'true') -and $ml.Count -eq $mf.Count);$jars=@(Get-ChildItem -LiteralPath $cache -File -Recurse -Filter '*.jar' -Force);if($jars.Count -lt $links.Count){$cacheOk=$false};if($cacheOk){foreach($l in $links){$identity=if($l.Label){[string]$l.Label}else{[string]$l.Id};$key=if($l.Type -eq 'ClientModLinks'){('ClientModLinks|{0} {1}: {2}' -f $identity,$l.Version,$l.Url)}else{('{0} {1}: {2}' -f $identity,$l.Version,$l.Url)};$idx=@();for($mi=0;$mi -lt $ml.Count;$mi++){if([string]$ml[$mi] -ceq $key){$idx+=$mi}};if($idx.Count -ne 1){$cacheOk=$false;break};$en=$mf[$idx[0]];if([string]$en.SourceUrl -cne $l.Url -or !$en.ModId -or !$en.ExpectedVersion){$cacheOk=$false;break};if($l.Id -and [string]$en.ModId -ine $l.Id){$cacheOk=$false;break};if($l.Version -and [string]$en.Version -cne $l.Version -and [string]$en.Version -notmatch ('(?i)(?<![0-9A-Za-z])'+[regex]::Escape($l.Version)+'(?![0-9A-Za-z])')){$cacheOk=$false;break};$fn=[string]$en.FileName;if(!$fn -or [IO.Path]::GetFileName($fn) -cne $fn){$cacheOk=$false;break};$fp=Join-Path $cache $fn;if(!(Test-Path -LiteralPath $fp -PathType Leaf)){$cacheOk=$false;break};$fi=Get-Item -LiteralPath $fp;if([long]$fi.Length -ne [long]$en.Length -or (Get-FileHash -LiteralPath $fp -Algorithm SHA256).Hash.ToLowerInvariant() -cne [string]$en.Sha256){$cacheOk=$false;break};$cm=@(Get-Mods $cache|Where-Object{$_.Id -ieq [string]$en.ModId});if($cm.Count -ne 1 -or $cm[0].Version -cne [string]$en.ExpectedVersion){$cacheOk=$false;break};$resolved += [pscustomobject]@{Id=[string]$en.ModId;Version=[string]$en.ExpectedVersion}}}}catch{$cacheOk=$false}}}; $versionsOk=$true;if($links.Count -gt 0){$mods=@(Get-Mods $target);for($i=0;$i -lt $links.Count;$i++){$l=$links[$i];if($cacheOk){$id=$resolved[$i].Id;$ver=$resolved[$i].Version;$strict=$true}elseif($l.Id -and $l.Version){$id=$l.Id;$ver=$l.Version;$strict=$false}else{$versionsOk=$false;break};$found=@($mods|Where-Object{$_.Id -ieq $id});if($found.Count -ne 1){$versionsOk=$false;break};if($strict){if($found[0].Version -cne $ver){$versionsOk=$false;break}}elseif($found[0].Version -cne $ver -and $found[0].Version -notmatch ('^'+[regex]::Escape($ver)+'[+_-].*')){$versionsOk=$false;break}}};if($versionsOk -and $links.Count -gt 0){$sourceMetadata=@(Get-Mods $source);for($i=0;$i -lt $links.Count;$i++){$l=$links[$i];if($l.Type -eq 'ClientModLinks'){$id=if($cacheOk){[string]$resolved[$i].Id}else{[string]$l.Id};if(!$id){$versionsOk=$false;break};$foundSource=@($sourceMetadata|Where-Object{$_.Id -ieq $id});if($foundSource.Count -ne 1){$versionsOk=$false;break}}}};$inputBuilder=New-Object Text.StringBuilder;foreach($f in Get-ChildItem -LiteralPath $source -File -Recurse -Force|Sort-Object FullName){$rel=$f.FullName.Substring($source.TrimEnd([char[]]@([char]92,[char]47)).Length).TrimStart([char[]]@([char]92,[char]47));[void]$inputBuilder.Append(([char]10+'SRC|'+$rel+'|'+$f.Length+'|'+$f.LastWriteTimeUtc.Ticks))};$manual=Join-Path $root 'Mods';if(Test-Path -LiteralPath $manual -PathType Container){$cachePrefix=$cache.TrimEnd([char[]]@([char]92,[char]47))+[IO.Path]::DirectorySeparatorChar;foreach($f in Get-ChildItem -LiteralPath $manual -File -Recurse -Filter '*.jar' -Force|Where-Object{-not $_.FullName.StartsWith($cachePrefix,[System.StringComparison]::OrdinalIgnoreCase)}|Sort-Object FullName){$rel=$f.FullName.Substring($manual.TrimEnd([char[]]@([char]92,[char]47)).Length).TrimStart([char[]]@([char]92,[char]47));[void]$inputBuilder.Append(([char]10+'MANUAL|'+$rel+'|'+$f.Length+'|'+$f.LastWriteTimeUtc.Ticks))}};$inputHash=Hash-Text $inputBuilder.ToString();$cfgHash=Get-PreparationConfigHash $cfgPath;$owner=$target+'.managed-by-goldfrite-script';$cf=Join-Path $target '.emc-bypass-config-sha256';$inf=Join-Path $target '.emc-bypass-inputs-sha256';$thf=Join-Path $target '.emc-bypass-target-sha256';$targetHashOk=$false;if(Test-Path -LiteralPath $thf -PathType Leaf){$tb=New-Object Text.StringBuilder;foreach($f in Get-ChildItem -LiteralPath $target -File -Recurse -Force|Where-Object{$_.FullName -ine $thf}|Sort-Object FullName){$rel=$f.FullName.Substring($target.TrimEnd([char[]]@([char]92,[char]47)).Length).TrimStart([char[]]@([char]92,[char]47));[void]$tb.Append(([char]10+'TARGET|'+$rel+'|'+$f.Length+'|'+$f.LastWriteTimeUtc.Ticks))};$targetHashOk=((Get-Content -LiteralPath $thf -Raw).Trim() -ceq (Hash-Text $tb.ToString()))};$ready=(Test-Path -LiteralPath $target -PathType Container) -and (Test-Path -LiteralPath $owner -PathType Leaf) -and (Test-Path -LiteralPath $cf -PathType Leaf) -and (Test-Path -LiteralPath $inf -PathType Leaf) -and $targetHashOk -and ((Get-Content -LiteralPath $cf -Raw).Trim() -ceq $cfgHash) -and ((Get-Content -LiteralPath $inf -Raw).Trim() -ceq $inputHash) -and $versionsOk;$legacyExtra=Join-Path $root 'ExtraMods';$legacyExtraJars=@();if(Test-Path -LiteralPath $legacyExtra -PathType Container){$legacyExtraJars=@(Get-ChildItem -LiteralPath $legacyExtra -File -Recurse -Filter '*.jar' -Force)};if(($legacyCacheManaged -and -not (Test-Path -LiteralPath $newCache -PathType Container)) -or $legacyExtraJars.Count -gt 0){$ready=$false}; $cooling=$false;$statePath=Join-Path $root 'UpdateCheckState.json';if($cooldown -gt 0 -and (Test-Path -LiteralPath $statePath -PathType Leaf)){try{$st=Get-Content -LiteralPath $statePath -Raw -Encoding UTF8|ConvertFrom-Json;$last=[DateTime]::Parse([string]$st.LastCheckUtc).ToUniversalTime();$cooling=($last.AddSeconds($cooldown) -gt [DateTime]::UtcNow)}catch{}};$status='PREPARE_ONLINE';if($links.Count -eq 0){if($ready){$status='READY'}else{$status='PREPARE_OFFLINE'}}elseif($ready -and ($cooling -or $env:ELB_AFTER_PREPARATION -eq '1')){$status='READY'}elseif($cooling){if($cacheOk){$status='PREPARE_OFFLINE'}else{$status='COOLDOWN_BLOCKED'}}; $record=$status+'|'+$target+'|'+$launcher+'|'+$show+'|OK';[IO.File]::WriteAllText($env:ELB_RESULT,$record,[Text.UTF8Encoding]::new($false)) } catch { $msg=$_.Exception.Message -replace '[\r\n|]+',' ';[IO.File]::WriteAllText($env:ELB_RESULT,('ERROR|-|-|false|'+$msg),[Text.UTF8Encoding]::new($false));[Console]::Error.WriteLine($msg);exit 1 }
+}
+elseif ($Mode -eq 'Prepare') {
 $ErrorActionPreference = 'Stop'
 
 if (-not (Get-Command -Name Get-FileHash -ErrorAction SilentlyContinue)) {
@@ -76,13 +83,17 @@ function Get-FabricModMetadata {
     }
 }
 
-function Test-ModVersionMatch {
-    param([string]$ActualVersion, [string]$ExpectedVersion)
+function Test-ReleaseVersionMatch {
+    param([string]$ReleaseVersion, [string]$ExpectedVersion)
 
     if ([string]::IsNullOrWhiteSpace($ExpectedVersion)) { return $true }
-    if ($ActualVersion -ceq $ExpectedVersion) { return $true }
-    $pattern = '^' + [regex]::Escape($ExpectedVersion) + '[+_-].*$'
-    return ($ActualVersion -cmatch $pattern)
+    if ($ReleaseVersion -ceq $ExpectedVersion) { return $true }
+    # The configured pin refers to the version label on Modrinth/CurseForge,
+    # not necessarily to fabric.mod.json's internal mod version.
+    # Token boundaries allow pins such as 0.9.6 to match mc26.3-0.9.6+fabric,
+    # while preventing 2.2.3 from matching 2.2.30.
+    $pattern = '(?i)(?<![0-9A-Za-z])' + [regex]::Escape($ExpectedVersion) + '(?![0-9A-Za-z])'
+    return [regex]::IsMatch([string]$ReleaseVersion, $pattern)
 }
 
 function Get-ModIdentity {
@@ -113,6 +124,58 @@ function Test-KeywordMatch {
         }
     }
     return $false
+}
+
+function Get-ModLinkIdentityParts {
+    param([Parameter(Mandatory = $true)][object]$Link)
+
+    $parts = @()
+    if (-not [string]::IsNullOrWhiteSpace([string]$Link.LinkLabel)) {
+        $parts += [string]$Link.LinkLabel
+    }
+    if (-not [string]::IsNullOrWhiteSpace([string]$Link.ModId)) {
+        $parts += [string]$Link.ModId
+    }
+
+    try {
+        $uri = [Uri][string]$Link.Url
+        $segments = @($uri.AbsolutePath.Trim('/') -split '/' | Where-Object { $_ -ne '' })
+        $slug = ''
+        if ($uri.DnsSafeHost -in @('modrinth.com', 'www.modrinth.com')) {
+            if ($segments.Count -ge 2 -and $segments[0] -in @('mod', 'plugin')) {
+                $slug = [Uri]::UnescapeDataString($segments[1])
+            }
+        }
+        elseif ($uri.DnsSafeHost -in @('curseforge.com', 'www.curseforge.com', 'minecraft.curseforge.com')) {
+            if ($segments.Count -ge 3 -and $segments[0] -eq 'minecraft' -and $segments[1] -eq 'mc-mods') {
+                $slug = [Uri]::UnescapeDataString($segments[2])
+            }
+        }
+        if (-not [string]::IsNullOrWhiteSpace($slug)) { $parts += $slug }
+    }
+    catch {
+        # Invalid or unsupported URLs are rejected by the downloader if they are not filtered.
+    }
+
+    return $parts
+}
+
+function Find-ModLinkExcludeKeyword {
+    param([Parameter(Mandatory = $true)][object]$Link, [string[]]$Keywords = @())
+
+    $identityParts = @(Get-ModLinkIdentityParts -Link $Link)
+    foreach ($keywordValue in $Keywords) {
+        $keyword = [string]$keywordValue
+        if ([string]::IsNullOrWhiteSpace($keyword)) { continue }
+        foreach ($partValue in $identityParts) {
+            $part = [string]$partValue
+            if (-not [string]::IsNullOrWhiteSpace($part) -and
+                $part.IndexOf($keyword, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                return $keyword
+            }
+        }
+    }
+    return $null
 }
 
 function Copy-FilteredFile {
@@ -351,10 +414,8 @@ function Get-ModrinthFile {
 
         $expectedVersion = [string]$Config.ModLinks[$Index - 1].ExpectedVersion
         if (-not [string]::IsNullOrWhiteSpace($expectedVersion)) {
-            $versionPattern = '^' + [regex]::Escape($expectedVersion) + '([+_-].*)?$'
             $matchingVersions = @($versions | Where-Object {
-                ([string]$_.version_number -ceq $expectedVersion) -or
-                ([string]$_.version_number -cmatch $versionPattern)
+                Test-ReleaseVersionMatch -ReleaseVersion ([string]$_.version_number) -ExpectedVersion $expectedVersion
             })
             if ($matchingVersions.Count -eq 0) {
                 throw "Modrinth не нашёл версию '$expectedVersion' проекта '$slug' для Minecraft $($Config.MinecraftVersion) / $($Config.ModLoader)."
@@ -565,7 +626,30 @@ function Get-CurseForgeFile {
 
 function Get-ModLinkManifestKey {
     param([object]$Link)
-    return ('{0} {1}: {2}' -f [string]$Link.ModId, [string]$Link.ExpectedVersion, [string]$Link.Url)
+
+    $identity = [string]$Link.ModId
+    if (-not [string]::IsNullOrWhiteSpace([string]$Link.LinkLabel)) {
+        $identity = [string]$Link.LinkLabel
+    }
+    if ([string]$Link.LinkType -eq 'ClientModLinks') {
+        return ('ClientModLinks|{0} {1}: {2}' -f $identity, [string]$Link.ExpectedVersion, [string]$Link.Url)
+    }
+    return ('{0} {1}: {2}' -f $identity, [string]$Link.ExpectedVersion, [string]$Link.Url)
+}
+
+function Find-ManifestEntryForLink {
+    param([Parameter(Mandatory = $true)][object]$Manifest, [Parameter(Mandatory = $true)][object]$Link)
+
+    $manifestLinks = @($Manifest.Links)
+    $manifestFiles = @($Manifest.Files)
+    $key = Get-ModLinkManifestKey -Link $Link
+    $matchingIndexes = @()
+    for ($i = 0; $i -lt $manifestLinks.Count; $i++) {
+        if ([string]$manifestLinks[$i] -ceq $key) { $matchingIndexes += $i }
+    }
+    if ($matchingIndexes.Count -ne 1) { return $null }
+    if ($matchingIndexes[0] -ge $manifestFiles.Count) { return $null }
+    return $manifestFiles[$matchingIndexes[0]]
 }
 
 function Set-ResolvedModLinksFromManifest {
@@ -573,12 +657,52 @@ function Set-ResolvedModLinksFromManifest {
 
     $manifestPath = Join-Path $DownloadDirectory '.emc-download-manifest.json'
     $manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop
-    for ($i = 0; $i -lt @($Config.ModLinks).Count; $i++) {
-        $entry = $manifest.Files[$i]
-        $link = $Config.ModLinks[$i]
+    foreach ($link in @($Config.ModLinks)) {
+        $entry = Find-ManifestEntryForLink -Manifest $manifest -Link $link
+        if ($null -eq $entry) {
+            throw "В кэше нет однозначной записи для ссылки '$($link.Url)'."
+        }
         $link | Add-Member -NotePropertyName ResolvedModId -NotePropertyValue ([string]$entry.ModId) -Force
         $link | Add-Member -NotePropertyName ResolvedVersion -NotePropertyValue ([string]$entry.ExpectedVersion) -Force
     }
+}
+
+function Prune-DownloadedModsCache {
+    param([string]$DownloadDirectory, [object]$Config)
+
+    $manifestPath = Join-Path $DownloadDirectory '.emc-download-manifest.json'
+    if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) { return }
+    $manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop
+    $activeKeys = @(@($Config.ModLinks) | ForEach-Object { Get-ModLinkManifestKey -Link $_ })
+    $activeEntries = @()
+    $activeFiles = @()
+
+    foreach ($link in @($Config.ModLinks)) {
+        $entry = Find-ManifestEntryForLink -Manifest $manifest -Link $link
+        if ($null -eq $entry) { throw "В кэше нет записи для активной ссылки '$($link.Url)'." }
+        $activeEntries += $entry
+        $activeFiles += [string]$entry.FileName
+    }
+
+    $oldLinks = @($manifest.Links)
+    $oldEntries = @($manifest.Files)
+    for ($i = 0; $i -lt $oldLinks.Count -and $i -lt $oldEntries.Count; $i++) {
+        if ($activeKeys -cnotcontains [string]$oldLinks[$i]) {
+            $oldName = [string]$oldEntries[$i].FileName
+            if (-not [string]::IsNullOrWhiteSpace($oldName) -and
+                [System.IO.Path]::GetFileName($oldName) -ceq $oldName -and
+                $activeFiles -notcontains $oldName) {
+                $oldPath = Join-Path $DownloadDirectory $oldName
+                if (Test-Path -LiteralPath $oldPath -PathType Leaf) {
+                    Remove-Item -LiteralPath $oldPath -Force
+                }
+            }
+        }
+    }
+
+    $manifest.Links = [object[]]$activeKeys
+    $manifest.Files = [object[]]$activeEntries
+    $manifest | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $manifestPath -Encoding UTF8
 }
 
 function Test-DownloadedModsCache {
@@ -598,21 +722,19 @@ function Test-DownloadedModsCache {
             [string]$manifest.MinecraftVersion -ne [string]$Config.MinecraftVersion -or
             [string]$manifest.ModLoader -ne [string]$Config.ModLoader -or
             [bool]$manifest.AllowPrerelease -ne [bool]$Config.AllowPrerelease -or
-            @($manifest.Links).Count -ne $links.Count -or
-            @($manifest.Files).Count -ne $links.Count) { return $false }
+            @($manifest.Links).Count -ne @($manifest.Files).Count) { return $false }
 
         $cachedJars = @(Get-ChildItem -LiteralPath $DownloadDirectory -File -Recurse -Filter '*.jar' -Force)
-        if ($cachedJars.Count -ne $links.Count) { return $false }
+        if ($cachedJars.Count -lt $links.Count) { return $false }
 
-        for ($i = 0; $i -lt $links.Count; $i++) {
-            $link = $links[$i]
-            if ([string]$manifest.Links[$i] -ne (Get-ModLinkManifestKey -Link $link)) { return $false }
-            $entry = $manifest.Files[$i]
+        foreach ($link in $links) {
+            $entry = Find-ManifestEntryForLink -Manifest $manifest -Link $link
+            if ($null -eq $entry) { return $false }
             if ([string]::IsNullOrWhiteSpace([string]$entry.ModId) -or
                 [string]::IsNullOrWhiteSpace([string]$entry.ExpectedVersion) -or
                 [string]$entry.SourceUrl -cne [string]$link.Url) { return $false }
             if (-not [string]::IsNullOrWhiteSpace([string]$link.ModId) -and [string]$entry.ModId -ine [string]$link.ModId) { return $false }
-            if (-not (Test-ModVersionMatch -ActualVersion ([string]$entry.ExpectedVersion) -ExpectedVersion ([string]$link.ExpectedVersion))) { return $false }
+            if (-not (Test-ReleaseVersionMatch -ReleaseVersion ([string]$entry.Version) -ExpectedVersion ([string]$link.ExpectedVersion))) { return $false }
 
             $fileName = [string]$entry.FileName
             if ([string]::IsNullOrWhiteSpace($fileName) -or [System.IO.Path]::GetFileName($fileName) -cne $fileName) { return $false }
@@ -650,6 +772,7 @@ function Sync-LinkedMods {
             throw 'Кулдаун активен, а локальный кэш не содержит требуемые версии модов. Сетевой запрос не выполнялся. Дождись окончания кулдауна или установи UpdateCheckCooldown = 0.'
         }
         Set-ResolvedModLinksFromManifest -DownloadDirectory $DownloadDirectory -Config $Config
+        Prune-DownloadedModsCache -DownloadDirectory $DownloadDirectory -Config $Config
         Write-Host 'Кулдаун активен: используются проверенные версии из локального кэша; сетевые запросы не выполнялись.' -ForegroundColor Yellow
         return
     }
@@ -658,7 +781,13 @@ function Sync-LinkedMods {
     $previousManifest = $null
     if ($previousCacheIsValid) {
         $previousManifest = Get-Content -LiteralPath (Join-Path $DownloadDirectory '.emc-download-manifest.json') -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop
-        $Config | Add-Member -NotePropertyName CachedFiles -NotePropertyValue @($previousManifest.Files) -Force
+        $activeCachedFiles = @()
+        foreach ($link in $links) {
+            $entry = Find-ManifestEntryForLink -Manifest $previousManifest -Link $link
+            if ($null -eq $entry) { throw "В кэше нет записи для активной ссылки '$($link.Url)'." }
+            $activeCachedFiles += $entry
+        }
+        $Config | Add-Member -NotePropertyName CachedFiles -NotePropertyValue @($activeCachedFiles) -Force
         $Config | Add-Member -NotePropertyName CachedDirectory -NotePropertyValue $DownloadDirectory -Force
     }
     else {
@@ -674,14 +803,16 @@ function Sync-LinkedMods {
         for ($i = 0; $i -lt $links.Count; $i++) {
             $link = $links[$i]
             $projectUrl = [string]$link.Url
+            $linkGroup = if ([string]$link.LinkType -eq 'ClientModLinks') { 'ClientModLinks' } else { 'ModLinks' }
+            $linkName = if (-not [string]::IsNullOrWhiteSpace([string]$link.LinkLabel)) { [string]$link.LinkLabel } elseif (-not [string]::IsNullOrWhiteSpace([string]$link.ModId)) { [string]$link.ModId } else { $projectUrl }
             if ($projectUrl -match '^https://(www\.)?modrinth\.com/') {
                 $versionLabel = if ([string]::IsNullOrWhiteSpace([string]$link.ExpectedVersion)) { 'latest' } else { [string]$link.ExpectedVersion }
-                Write-Host ('[{0}/{1}] Modrinth: {2} [{3}]' -f ($i + 1), $links.Count, $projectUrl, $versionLabel)
+                Write-Host ('[{0}/{1}] [{2}] Modrinth: {3} [{4}]' -f ($i + 1), $links.Count, $linkGroup, $linkName, $versionLabel)
                 $downloadInfo = Get-ModrinthFile -ProjectUrl $projectUrl -DestinationDirectory $tempDirectory -Index ($i + 1) -Config $Config
             }
             elseif ($projectUrl -match '^https://(www\.|minecraft\.)?curseforge\.com/') {
                 $versionLabel = if ([string]::IsNullOrWhiteSpace([string]$link.ExpectedVersion)) { 'latest' } else { [string]$link.ExpectedVersion }
-                Write-Host ('[{0}/{1}] CurseForge: {2} [{3}]' -f ($i + 1), $links.Count, $projectUrl, $versionLabel)
+                Write-Host ('[{0}/{1}] [{2}] CurseForge: {3} [{4}]' -f ($i + 1), $links.Count, $linkGroup, $linkName, $versionLabel)
                 $downloadInfo = Get-CurseForgeFile -ProjectUrl $projectUrl -DestinationDirectory $tempDirectory -Index ($i + 1) -Config $Config
             }
             else {
@@ -691,15 +822,17 @@ function Sync-LinkedMods {
             $downloadPath = Join-Path $tempDirectory ([string]$downloadInfo.FileName)
             $metadata = Get-FabricModMetadata -Path $downloadPath
             if ($null -eq $metadata) {
-                throw "В загруженном JAR не найден корректный fabric.mod.json: $($downloadInfo.FileName)"
+                throw "В загруженном JAR для ссылки '$linkName' не найден корректный fabric.mod.json: $($downloadInfo.FileName)"
             }
             if (-not [string]::IsNullOrWhiteSpace([string]$link.ModId) -and $metadata.Id -ine [string]$link.ModId) {
                 throw "Mod ID не совпадает: в config.cfg указано '$($link.ModId)', а в fabric.mod.json найдено '$($metadata.Id)' ($($downloadInfo.FileName))."
             }
-            if (-not (Test-ModVersionMatch -ActualVersion $metadata.Version -ExpectedVersion ([string]$link.ExpectedVersion))) {
-                throw "Версия мода не совпадает: для '$($link.ModId)' указано '$($link.ExpectedVersion)', а в fabric.mod.json найдено '$($metadata.Version)'. Проверь версию в config.cfg и ссылку."
+            if (-not (Test-ReleaseVersionMatch -ReleaseVersion ([string]$downloadInfo.Version) -ExpectedVersion ([string]$link.ExpectedVersion))) {
+                throw "Версия релиза '$linkName' не совпадает: в config.cfg указано '$($link.ExpectedVersion)', а источник выбрал '$($downloadInfo.Version)'. Проверь закреплённую версию и ссылку."
             }
             $downloadInfo | Add-Member -NotePropertyName ModId -NotePropertyValue $metadata.Id
+            # Version = provider release label (Modrinth/CurseForge).
+            # ExpectedVersion = actual version from fabric.mod.json.
             $downloadInfo | Add-Member -NotePropertyName ExpectedVersion -NotePropertyValue $metadata.Version
             Write-Host ('  Загружен: {0} ({1} {2})' -f $downloadInfo.FileName, $metadata.Id, $metadata.Version) -ForegroundColor Green
             $manifestFiles += $downloadInfo
@@ -707,7 +840,7 @@ function Sync-LinkedMods {
 
         $resolvedDuplicates = @($manifestFiles | Group-Object { [string]$_.ModId } | Where-Object { $_.Count -gt 1 })
         if ($resolvedDuplicates.Count -gt 0) {
-            throw ('Несколько ссылок в [ModLinks] указывают на один Fabric mod ID: ' + (($resolvedDuplicates | ForEach-Object { $_.Name }) -join ', '))
+            throw ('Несколько ссылок в [ModLinks] / [ClientModLinks] указывают на один Fabric mod ID: ' + (($resolvedDuplicates | ForEach-Object { $_.Name }) -join ', '))
         }
 
         Set-Content -LiteralPath (Join-Path $tempDirectory '.emc-bypass-downloads-managed') -Value 'Managed by EMC Launch Bypass.' -Encoding ASCII
@@ -727,11 +860,12 @@ function Sync-LinkedMods {
         $samePayloads = $previousCacheIsValid
         if ($samePayloads) {
             for ($i = 0; $i -lt $manifestFiles.Count; $i++) {
-                $oldEntry = $previousManifest.Files[$i]
+                $oldEntry = $Config.CachedFiles[$i]
                 $newEntry = $manifestFiles[$i]
                 if ([string]$oldEntry.FileName -cne [string]$newEntry.FileName -or
                     [string]$oldEntry.SourceUrl -cne [string]$newEntry.SourceUrl -or
                     [string]$oldEntry.ModId -cne [string]$newEntry.ModId -or
+                    [string]$oldEntry.Version -cne [string]$newEntry.Version -or
                     [string]$oldEntry.ExpectedVersion -cne [string]$newEntry.ExpectedVersion -or
                     [long]$oldEntry.Length -ne [long]$newEntry.Length -or
                     [string]$oldEntry.Sha256 -cne [string]$newEntry.Sha256) {
@@ -742,6 +876,16 @@ function Sync-LinkedMods {
         }
         if ($samePayloads) {
             Remove-Item -LiteralPath $tempDirectory -Recurse -Force
+            $activeFileNames = @($manifestFiles | ForEach-Object { [string]$_.FileName })
+            foreach ($oldEntry in @($previousManifest.Files)) {
+                $oldName = [string]$oldEntry.FileName
+                if (-not [string]::IsNullOrWhiteSpace($oldName) -and
+                    [System.IO.Path]::GetFileName($oldName) -ceq $oldName -and
+                    $activeFileNames -notcontains $oldName) {
+                    $oldPath = Join-Path $DownloadDirectory $oldName
+                    if (Test-Path -LiteralPath $oldPath -PathType Leaf) { Remove-Item -LiteralPath $oldPath -Force }
+                }
+            }
             $manifest | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath (Join-Path $DownloadDirectory '.emc-download-manifest.json') -Encoding UTF8
             Set-ResolvedModLinksFromManifest -DownloadDirectory $DownloadDirectory -Config $Config
             $script:OnlineLookupPerformed = $true
@@ -933,6 +1077,29 @@ function Save-UpdateCheckState {
     catch { Write-Warning ("Не удалось сохранить время последней онлайн-проверки: " + $_.Exception.Message) }
 }
 
+function Get-PreparationConfigHash {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    # JavaArguments affects only JVM launch options, not the prepared mod contents.
+    # Keep the original file bytes (including a UTF-8 BOM, if present) in the hash,
+    # except for the JavaArguments assignment in [Options].
+    $text = [System.Text.UTF8Encoding]::new($false).GetString([System.IO.File]::ReadAllBytes($Path))
+    $pattern = '(?ims)(^\[Options\][ \t]*\r?\n)(.*?)(?=^\[|\z)'
+    $evaluator = [System.Text.RegularExpressions.MatchEvaluator]{
+        param($match)
+        $body = [regex]::Replace($match.Groups[2].Value, '(?im)^[ \t]*JavaArguments[ \t]*=[^\r\n]*(?:\r?\n|$)', '')
+        return ($match.Groups[1].Value + $body)
+    }
+    $normalized = [regex]::Replace($text, $pattern, $evaluator)
+
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = [System.Text.UTF8Encoding]::new($false).GetBytes($normalized)
+        return [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '').ToLowerInvariant()
+    }
+    finally { $sha.Dispose() }
+}
+
 function Get-PreparationFingerprint {
     param(
         [object]$Config,
@@ -1004,14 +1171,14 @@ function Read-CfgFile {
         $line = $rawLine.Trim()
 
         if ($line -match '^\[([^\]]+)\]$') {
-            if ($insideModLinksBlock) { throw 'Блок [ModLinks] не закрыт перед следующей секцией.' }
+            if ($insideModLinksBlock) { throw "Блок [$currentSection] не закрыт перед следующей секцией." }
             $currentSection = $Matches[1].Trim()
             $insideModLinksBlock = $false
             if ([string]::IsNullOrWhiteSpace($currentSection)) {
                 throw "Пустое название секции в config.cfg, строка $lineNumber."
             }
             if (-not $sections.ContainsKey($currentSection)) { $sections[$currentSection] = @{} }
-            if ($currentSection -eq 'ModLinks') { $sections[$currentSection]['Links'] = @() }
+            if ($currentSection -in @('ModLinks', 'ClientModLinks')) { $sections[$currentSection]['Links'] = @() }
             continue
         }
 
@@ -1020,17 +1187,20 @@ function Read-CfgFile {
             throw "Параметр вне секции в config.cfg, строка $lineNumber. Сначала укажи секцию в квадратных скобках."
         }
 
-        if ($currentSection -eq 'ModLinks') {
-            if ($line -eq '>') { if ($insideModLinksBlock) { throw "Вложенный блок [ModLinks], строка $lineNumber." }; $insideModLinksBlock = $true; continue }
-            if ($line -eq '<') { if (-not $insideModLinksBlock) { throw "Лишний символ < в [ModLinks], строка $lineNumber." }; $insideModLinksBlock = $false; continue }
+        if ($currentSection -in @('ModLinks', 'ClientModLinks')) {
+            if ($line -eq '>') { if ($insideModLinksBlock) { throw "Вложенный блок [$currentSection], строка $lineNumber." }; $insideModLinksBlock = $true; continue }
+            if ($line -eq '<') { if (-not $insideModLinksBlock) { throw "Лишний символ < в [$currentSection], строка $lineNumber." }; $insideModLinksBlock = $false; continue }
             if ($insideModLinksBlock) {
                 if ($line -match '^([A-Za-z0-9_.-]+)\s+([^:\s]+)\s*:\s*(https://\S+)$') {
-                    $link = [pscustomobject]@{ ModId = [string]$Matches[1]; ExpectedVersion = [string]$Matches[2]; Url = [string]$Matches[3] }
+                    $link = [pscustomobject]@{ ModId = ''; LinkLabel = [string]$Matches[1]; ExpectedVersion = [string]$Matches[2]; Url = [string]$Matches[3]; LinkType = [string]$currentSection }
+                }
+                elseif ($line -match '^([A-Za-z0-9_.-]+)\s*:\s*(https://\S+)$') {
+                    $link = [pscustomobject]@{ ModId = ''; LinkLabel = [string]$Matches[1]; ExpectedVersion = ''; Url = [string]$Matches[2]; LinkType = [string]$currentSection }
                 }
                 elseif ($line -match '^https://\S+$') {
-                    $link = [pscustomobject]@{ ModId = ''; ExpectedVersion = ''; Url = [string]$line }
+                    $link = [pscustomobject]@{ ModId = ''; LinkLabel = ''; ExpectedVersion = ''; Url = [string]$line; LinkType = [string]$currentSection }
                 }
-                else { throw "Некорректная запись в [ModLinks], строка $lineNumber`: '$line'. Ожидается URL или 'modid version: https://...'" }
+                else { throw "Некорректная запись в [$currentSection], строка $lineNumber`: '$line'. Ожидается URL, 'название: URL' или 'название версия: URL'." }
                 $sections[$currentSection]['Links'] += $link
                 continue
             }
@@ -1044,7 +1214,7 @@ function Read-CfgFile {
         $sections[$currentSection][$key] = $value
     }
 
-    if ($insideModLinksBlock) { throw 'Блок [ModLinks] не закрыт. Добавь отдельную строку < после последней ссылки.' }
+    if ($insideModLinksBlock) { throw "Блок [$currentSection] не закрыт. Добавь отдельную строку < после последней ссылки." }
     return $sections
 }
 
@@ -1082,10 +1252,34 @@ function ConvertFrom-CfgBoolean {
 try {
     if (-not (Test-Path -LiteralPath $configPath -PathType Leaf)) { throw "Не найден файл конфигурации: $configPath" }
     $cfg = Read-CfgFile -Path $configPath
-    $configuredModIds = @($cfg['ModLinks']['Links'] | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_.ModId) } | ForEach-Object { [string]$_.ModId })
+    if (-not $cfg.ContainsKey('ModLinks')) { $cfg['ModLinks'] = @{ Links = @() } }
+    if (-not $cfg.ContainsKey('ClientModLinks')) { $cfg['ClientModLinks'] = @{ Links = @() } }
+    $allConfiguredLinks = @($cfg['ModLinks']['Links']) + @($cfg['ClientModLinks']['Links'])
+    $excludeKeywords = @(ConvertFrom-CfgList -Value (Get-CfgValue -Sections $cfg -Section 'ModFilters' -Key 'ExcludeKeywords'))
+    $activeConfiguredLinks = @()
+    $excludedConfiguredLinks = @()
+    foreach ($configuredLink in $allConfiguredLinks) {
+        $matchedKeyword = Find-ModLinkExcludeKeyword -Link $configuredLink -Keywords $excludeKeywords
+        if (-not [string]::IsNullOrWhiteSpace([string]$matchedKeyword)) {
+            $excludedConfiguredLinks += $configuredLink
+            $linkGroup = if ([string]$configuredLink.LinkType -eq 'ClientModLinks') { 'ClientModLinks' } else { 'ModLinks' }
+            Write-Host ("Пропущена ссылка до скачивания [{0}] по ExcludeKeywords '{1}': {2}" -f $linkGroup, $matchedKeyword, [string]$configuredLink.Url) -ForegroundColor Yellow
+        }
+        else {
+            $activeConfiguredLinks += $configuredLink
+        }
+    }
+
+    $duplicateUrls = @($activeConfiguredLinks | Group-Object { ([string]$_.Url).TrimEnd('/') } | Where-Object { $_.Count -gt 1 })
+    if ($duplicateUrls.Count -gt 0) {
+        $duplicateUrlList = @($duplicateUrls | ForEach-Object { $_.Name }) -join ', '
+        throw ("Одинаковые ссылки повторяются в [ModLinks] / [ClientModLinks]: $duplicateUrlList. Удали дубликаты из config.cfg.")
+    }
+
+    $configuredModIds = @($activeConfiguredLinks | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_.ModId) } | ForEach-Object { [string]$_.ModId })
     $duplicateModIds = @($configuredModIds | Group-Object | Where-Object { $_.Count -gt 1 })
     if ($duplicateModIds.Count -gt 0) {
-        throw ('В [ModLinks] повторяются Fabric mod ID: ' + (($duplicateModIds | ForEach-Object { $_.Name }) -join ', '))
+        throw ('В активных ссылках [ModLinks] и [ClientModLinks] повторяются Fabric mod ID: ' + (($duplicateModIds | ForEach-Object { $_.Name }) -join ', '))
     }
 
     # Папка исходных модов EMC имеет стандартное имя mods.
@@ -1096,14 +1290,15 @@ try {
         TargetModsFolderName = (Get-CfgValue -Sections $cfg -Section 'Paths' -Key 'TargetModsFolderName')
         ManualModsDirectory = 'Mods'
         DownloadedModsDirectory = '.download-cache'
-        ExcludeKeywords = @(ConvertFrom-CfgList -Value (Get-CfgValue -Sections $cfg -Section 'ModFilters' -Key 'ExcludeKeywords'))
+        ExcludeKeywords = @($excludeKeywords)
         # Необязательный параметр: можно добавить RemoveKeywords в [ModFilters], если понадобится.
         RemoveKeywords = @(ConvertFrom-CfgList -Value (Get-CfgValue -Sections $cfg -Section 'ModFilters' -Key 'RemoveKeywords'))
         MinecraftVersion = (Get-CfgValue -Sections $cfg -Section 'Downloads' -Key 'MinecraftVersion' -Default '26.3')
         ModLoader = (Get-CfgValue -Sections $cfg -Section 'Downloads' -Key 'ModLoader' -Default 'fabric')
         CurseForgeApiKey = (Get-CfgValue -Sections $cfg -Section 'Downloads' -Key 'CurseForgeApiKey')
         AllowPrerelease = (ConvertFrom-CfgBoolean -Value (Get-CfgValue -Sections $cfg -Section 'Downloads' -Key 'AllowPrerelease' -Default 'false') -SettingName 'AllowPrerelease')
-        ModLinks = @($cfg['ModLinks']['Links'])
+        ModLinks = @($activeConfiguredLinks)
+        ClientModLinks = @($activeConfiguredLinks | Where-Object { [string]$_.LinkType -eq 'ClientModLinks' })
     }
 
     $gameDirectoryValue = [Environment]::ExpandEnvironmentVariables([string]$config.GameDirectory)
@@ -1159,8 +1354,32 @@ try {
     Write-Host "Папка модов   : $manualMods"
     Write-Host "Кэш ссылок    : $downloadedMods"
     Write-Host 'Исходная папка модов не будет изменена.' -ForegroundColor Green
+    if ($excludeKeywords.Count -gt 0) {
+        Write-Host ("Фильтр ссылок до скачивания: {0}; пропущено ссылок: {1}; осталось: {2}" -f ($excludeKeywords -join ', '), $excludedConfiguredLinks.Count, $activeConfiguredLinks.Count) -ForegroundColor Cyan
+    }
 
     Sync-LinkedMods -DownloadDirectory $downloadedMods -Config $config -Offline:$Offline
+
+    if (@($config.ClientModLinks).Count -gt 0) {
+        $sourceMetadata = @()
+        foreach ($sourceJar in @(Get-ChildItem -LiteralPath $sourceMods -File -Recurse -Filter '*.jar' -Force)) {
+            $sourceMod = Get-FabricModMetadata -Path $sourceJar.FullName
+            if ($null -ne $sourceMod) { $sourceMetadata += $sourceMod }
+        }
+        foreach ($clientLink in @($config.ClientModLinks)) {
+            $matchesInSource = @($sourceMetadata | Where-Object { $_.Id -ieq [string]$clientLink.ResolvedModId })
+            if ($matchesInSource.Count -eq 0) {
+                $script:OnlineLookupPerformed = $false
+                throw "[ClientModLinks] содержит '$($clientLink.ResolvedModId)', но такого Fabric Mod ID нет в исходной папке EMC. Этот блок предназначен только для обновления уже установленных модов."
+            }
+            if ($matchesInSource.Count -gt 1) {
+                $script:OnlineLookupPerformed = $false
+                throw "В исходной папке EMC найдено несколько JAR с Fabric Mod ID '$($clientLink.ResolvedModId)'. Устрани дубликаты перед обновлением."
+            }
+            Write-Host ("Клиентский мод найден: {0} ({1}); обновление до {2}." -f $matchesInSource[0].Name, $clientLink.ResolvedModId, $clientLink.ResolvedVersion) -ForegroundColor Cyan
+        }
+    }
+
     Set-CacheDirectoryVisible -Directory $downloadedMods
 
     # An online check can complete without changing any input JAR. In that case the
@@ -1172,7 +1391,7 @@ try {
         (Test-Path -LiteralPath $inputHashFile -PathType Leaf) -and
         (Test-Path -LiteralPath (Join-Path $targetMods '.emc-bypass-target-sha256') -PathType Leaf)) {
         $expectedFingerprint = Get-PreparationFingerprint -Config $config -SourceMods $sourceMods -ManualMods $manualMods -DownloadedMods $downloadedMods
-        $expectedConfigHash = (Get-FileHash -LiteralPath $configPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        $expectedConfigHash = Get-PreparationConfigHash -Path $configPath
         $expectedInputHash = Get-InputFingerprint -SourceMods $sourceMods -ManualMods $manualMods -DownloadedMods $downloadedMods
         $expectedTargetHash = Get-TargetFolderFingerprint -Directory $targetMods
         $storedFingerprint = (Get-Content -LiteralPath $fingerprintFile -Raw).Trim()
@@ -1200,7 +1419,7 @@ try {
     }
 
     New-Item -ItemType Directory -Path $targetMods -Force | Out-Null
-    Set-Content -LiteralPath $ownerMarker -Value 'Managed by Start-GoldFrite.ps1.' -Encoding UTF8
+    Set-Content -LiteralPath $ownerMarker -Value 'Managed by EMC-Launch-Bypass.ps1.' -Encoding UTF8
 
     Write-Section 'Подготовка модов'
     $sourceCopied = 0
@@ -1272,7 +1491,7 @@ try {
     # Recalculate the unified Mods folder and linked-mod cache before stamping the completed folder.
     $currentFingerprint = Get-PreparationFingerprint -Config $config -SourceMods $sourceMods -ManualMods $manualMods -DownloadedMods $downloadedMods
     Set-Content -LiteralPath $fingerprintFile -Value $currentFingerprint -Encoding ASCII
-    $configHash = (Get-FileHash -LiteralPath $configPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $configHash = Get-PreparationConfigHash -Path $configPath
     Set-Content -LiteralPath $configHashFile -Value $configHash -Encoding ASCII -NoNewline
     $inputHash = Get-InputFingerprint -SourceMods $sourceMods -ManualMods $manualMods -DownloadedMods $downloadedMods
     Set-Content -LiteralPath $inputHashFile -Value $inputHash -Encoding ASCII -NoNewline
@@ -1288,7 +1507,8 @@ try {
     Write-Host "ExcludeKeywords               : $($excludeKeywords -join ', ')"
     Write-Host "RemoveKeywords                : $($removeKeywords -join ', ')"
 
-    Write-Host 'Подготовка завершена. Запуск GoldFrite будет выполнен BAT-файлом.' -ForegroundColor Green
+    Save-UpdateCheckState
+    Write-Host 'Подготовка завершена. Контроллер EMC-Launch-Bypass.ps1 продолжит запуск GoldFrite.' -ForegroundColor Green
 }
 catch {
     Write-Host ''
@@ -1303,3 +1523,263 @@ finally {
 }
 
 exit 0
+}
+else {
+$ErrorActionPreference = 'Stop'
+$scriptRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
+$configPath = Join-Path $scriptRoot 'config.cfg'
+$powerShellExeName = if ($PSVersionTable.PSEdition -eq 'Core') { 'pwsh.exe' } else { 'powershell.exe' }
+$powerShellExe = Join-Path -Path $PSHOME -ChildPath $powerShellExeName
+if (-not (Test-Path -LiteralPath $powerShellExe -PathType Leaf)) {
+    $powerShellCommand = Get-Command -Name $powerShellExeName -CommandType Application -ErrorAction Stop
+    $powerShellExe = $powerShellCommand.Source
+}
+
+function Invoke-LocalStateCheck {
+    param(
+        [Parameter(Mandatory = $true)][string]$Root,
+        [Parameter(Mandatory = $true)][string]$PowerShellPath,
+        [switch]$AfterPreparation
+    )
+
+    $token = [Guid]::NewGuid().ToString('N')
+    $statePath = Join-Path ([IO.Path]::GetTempPath()) ('EMC-LB-state-' + $token + '.txt')
+    $logPath = Join-Path ([IO.Path]::GetTempPath()) ('EMC-LB-check-' + $token + '.log')
+    $hadRoot = Test-Path Env:ELB_ROOT
+    $oldRoot = $env:ELB_ROOT
+    $hadResult = Test-Path Env:ELB_RESULT
+    $oldResult = $env:ELB_RESULT
+    $hadAfterPreparation = Test-Path Env:ELB_AFTER_PREPARATION
+    $oldAfterPreparation = $env:ELB_AFTER_PREPARATION
+
+    try {
+        $env:ELB_ROOT = $Root
+        $env:ELB_RESULT = $statePath
+        if ($AfterPreparation) { $env:ELB_AFTER_PREPARATION = '1' }
+        else { Remove-Item Env:ELB_AFTER_PREPARATION -ErrorAction SilentlyContinue }
+        & $PowerShellPath -NoLogo -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath -Mode Check *> $logPath
+        $checkerExit = $LASTEXITCODE
+
+        if (-not (Test-Path -LiteralPath $statePath -PathType Leaf)) {
+            $details = if (Test-Path -LiteralPath $logPath) { (Get-Content -LiteralPath $logPath -Raw -ErrorAction SilentlyContinue) } else { '' }
+            throw ("Local checker did not create its result file (exit code $checkerExit).`n$details")
+        }
+
+        $record = [IO.File]::ReadAllText($statePath, [Text.Encoding]::UTF8)
+        $parts = [regex]::Split($record, '\|', 5)
+        if ($parts.Count -lt 5) { throw "Invalid local checker result: $record" }
+        if ($checkerExit -ne 0 -or $parts[0] -eq 'ERROR') {
+            $details = if (Test-Path -LiteralPath $logPath) { (Get-Content -LiteralPath $logPath -Raw -ErrorAction SilentlyContinue) } else { '' }
+            throw ("Local checker failed: $($parts[4])`n$details")
+        }
+
+        return [pscustomobject]@{
+            Status = [string]$parts[0]
+            TargetMods = [string]$parts[1]
+            Launcher = [string]$parts[2]
+            ShowRecommendations = [string]$parts[3]
+            Message = [string]$parts[4]
+        }
+    }
+    finally {
+        if ($hadRoot) { $env:ELB_ROOT = $oldRoot } else { Remove-Item Env:ELB_ROOT -ErrorAction SilentlyContinue }
+        if ($hadResult) { $env:ELB_RESULT = $oldResult } else { Remove-Item Env:ELB_RESULT -ErrorAction SilentlyContinue }
+        if ($hadAfterPreparation) { $env:ELB_AFTER_PREPARATION = $oldAfterPreparation } else { Remove-Item Env:ELB_AFTER_PREPARATION -ErrorAction SilentlyContinue }
+        Remove-Item -LiteralPath $statePath, $logPath -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Invoke-ModPreparation {
+    param(
+        [Parameter(Mandatory = $true)][string]$PowerShellPath,
+        [switch]$Offline
+    )
+
+    $arguments = @('-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath, '-Mode', 'Prepare')
+    if ($Offline) { $arguments += '-Offline' }
+    & $PowerShellPath @arguments
+    $prepareExit = $LASTEXITCODE
+    if ($prepareExit -ne 0) {
+        throw "Mod preparation failed with exit code $prepareExit."
+    }
+}
+
+function Read-ConfigOptions {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    $section = ''
+    $javaArguments = ''
+    $recommendations = @()
+    foreach ($line in [IO.File]::ReadAllLines($Path, [Text.Encoding]::UTF8)) {
+        $trimmed = $line.Trim()
+        if ($trimmed -match '^\[([^\]]+)\]$') {
+            $section = $Matches[1]
+            continue
+        }
+        if (-not $trimmed -or $trimmed.StartsWith('#') -or $trimmed.StartsWith(';')) { continue }
+        if ($section -ieq 'Options' -and $trimmed -match '^JavaArguments\s*=\s*(.*)$') {
+            $javaArguments = $Matches[1].Trim()
+        }
+        elseif ($section -ieq 'Recommendations' -and $trimmed -match '^\d+\s*=\s*(.*)$') {
+            $recommendations += $Matches[1].Trim()
+        }
+    }
+
+    return [pscustomobject]@{
+        JavaArguments = $javaArguments
+        Recommendations = @($recommendations)
+    }
+}
+
+function Select-LauncherExecutable {
+    param([Parameter(Mandatory = $true)][string]$PowerShellPath)
+
+    $resultPath = Join-Path ([IO.Path]::GetTempPath()) ('EMC-LB-launcher-' + [Guid]::NewGuid().ToString('N') + '.txt')
+    $hadResult = Test-Path Env:ELB_PICKER_RESULT
+    $oldResult = $env:ELB_PICKER_RESULT
+    $pickerCode = @'
+Add-Type -AssemblyName System.Windows.Forms
+$dialog = New-Object System.Windows.Forms.OpenFileDialog
+$dialog.Title = 'Выбери файл EMC Launcher.exe'
+$dialog.Filter = 'Исполняемые файлы (*.exe)|*.exe|Все файлы (*.*)|*.*'
+$dialog.CheckFileExists = $true
+$dialog.Multiselect = $false
+try {
+    if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+        [IO.File]::WriteAllText($env:ELB_PICKER_RESULT, $dialog.FileName, [Text.UTF8Encoding]::new($false))
+    }
+}
+finally {
+    $dialog.Dispose()
+}
+'@
+
+    try {
+        $env:ELB_PICKER_RESULT = $resultPath
+        $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($pickerCode))
+        & $PowerShellPath -NoLogo -NoProfile -STA -ExecutionPolicy Bypass -EncodedCommand $encoded
+        $pickerExit = $LASTEXITCODE
+        if ($pickerExit -ne 0) { throw "Launcher picker failed with exit code $pickerExit." }
+        if (-not (Test-Path -LiteralPath $resultPath -PathType Leaf)) { return $null }
+        return [IO.File]::ReadAllText($resultPath, [Text.Encoding]::UTF8).Trim()
+    }
+    finally {
+        if ($hadResult) { $env:ELB_PICKER_RESULT = $oldResult } else { Remove-Item Env:ELB_PICKER_RESULT -ErrorAction SilentlyContinue }
+        Remove-Item -LiteralPath $resultPath -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Start-ConfiguredLauncher {
+    param(
+        [Parameter(Mandatory = $true)][string]$LauncherPath,
+        [Parameter(Mandatory = $true)][string]$ModsPath,
+        [Parameter(Mandatory = $true)][string]$PowerShellArguments
+    )
+
+    if ($LauncherPath -eq '-') {
+        $LauncherPath = Select-LauncherExecutable -PowerShellPath $powerShellExe
+        if ([string]::IsNullOrWhiteSpace($LauncherPath)) {
+            Write-Host '[INFO] Launcher selection was cancelled.' -ForegroundColor Yellow
+            return $false
+        }
+    }
+
+    $launcherFullPath = [IO.Path]::GetFullPath([Environment]::ExpandEnvironmentVariables($LauncherPath))
+    $modsFullPath = [IO.Path]::GetFullPath($ModsPath)
+    if (-not (Test-Path -LiteralPath $launcherFullPath -PathType Leaf)) { throw "Launcher executable was not found: $launcherFullPath" }
+    if (-not (Test-Path -LiteralPath $modsFullPath -PathType Container)) { throw "Prepared mods folder was not found: $modsFullPath" }
+
+    $running = @(Get-Process -ErrorAction SilentlyContinue | Where-Object {
+        try {
+            $processPath = $_.Path
+            -not [string]::IsNullOrWhiteSpace([string]$processPath) -and
+                [IO.Path]::GetFullPath($processPath) -ieq $launcherFullPath
+        }
+        catch { $false }
+    })
+    if ($running.Count -gt 0) {
+        throw 'GoldFrite is already running. Close it completely, including its system tray icon, and retry.'
+    }
+
+    $hadJavaToolOptions = Test-Path Env:JAVA_TOOL_OPTIONS
+    $oldJavaToolOptions = $env:JAVA_TOOL_OPTIONS
+    try {
+        $pattern = '(?<!\S)-Dfabric\.modsFolder=(?:"[^"]*"|\S+)'
+        $baseOptions = ([string]$oldJavaToolOptions -replace $pattern, '').Trim()
+        $newOptions = @()
+        if ($baseOptions) { $newOptions += $baseOptions }
+        if ($PowerShellArguments) { $newOptions += $PowerShellArguments }
+        $newOptions += ('-Dfabric.modsFolder="' + $modsFullPath + '"')
+        $env:JAVA_TOOL_OPTIONS = $newOptions -join ' '
+
+        $process = Start-Process -FilePath $launcherFullPath -WorkingDirectory (Split-Path -Parent $launcherFullPath) -PassThru -ErrorAction Stop
+        Write-Host ("[OK] GoldFrite started. PID: {0}" -f $process.Id) -ForegroundColor Green
+        Write-Host '[INFO] JavaArguments and fabric.modsFolder were passed through JAVA_TOOL_OPTIONS.' -ForegroundColor Cyan
+    }
+    finally {
+        if ($hadJavaToolOptions) { $env:JAVA_TOOL_OPTIONS = $oldJavaToolOptions }
+        else { Remove-Item Env:JAVA_TOOL_OPTIONS -ErrorAction SilentlyContinue }
+    }
+
+    return $true
+}
+
+$exitCode = 0
+try {
+    if (-not (Test-Path -LiteralPath $configPath -PathType Leaf)) { throw "config.cfg was not found: $configPath" }
+
+    Set-Location -LiteralPath $scriptRoot
+    Write-Host '[EMC Launch Bypass] Checking local configuration and prepared mods...' -ForegroundColor Cyan
+    $state = Invoke-LocalStateCheck -Root $scriptRoot -PowerShellPath $powerShellExe
+
+    switch ($state.Status) {
+        'READY' {
+            Write-Host '[OK] Prepared mods are up to date. No preparation is needed.' -ForegroundColor Green
+        }
+        'PREPARE_ONLINE' {
+            Write-Host '[INFO] Update-check cooldown expired. Preparing mods and checking linked versions online...' -ForegroundColor Cyan
+            Invoke-ModPreparation -PowerShellPath $powerShellExe
+            Write-Host '[INFO] Verifying the prepared mods folder...' -ForegroundColor Cyan
+            $state = Invoke-LocalStateCheck -Root $scriptRoot -PowerShellPath $powerShellExe -AfterPreparation
+            if ($state.Status -ne 'READY') { throw "Preparation finished, but local verification status is '$($state.Status)'." }
+        }
+        'PREPARE_OFFLINE' {
+            Write-Host '[INFO] Update-check cooldown is active. Preparing mods from the verified local cache...' -ForegroundColor Yellow
+            Invoke-ModPreparation -PowerShellPath $powerShellExe -Offline
+            Write-Host '[INFO] Verifying the prepared mods folder...' -ForegroundColor Cyan
+            $state = Invoke-LocalStateCheck -Root $scriptRoot -PowerShellPath $powerShellExe -AfterPreparation
+            if ($state.Status -ne 'READY') { throw "Preparation finished, but local verification status is '$($state.Status)'." }
+        }
+        'COOLDOWN_BLOCKED' {
+            throw 'Update-check cooldown is active, but the verified local cache cannot satisfy the configured mod versions. Wait for cooldown expiration or set UpdateCheckCooldown = 0 in config.cfg.'
+        }
+        default { throw "Unknown local checker status: '$($state.Status)'" }
+    }
+
+    $configOptions = Read-ConfigOptions -Path $configPath
+    if ($state.ShowRecommendations -ieq 'true' -and $configOptions.Recommendations.Count -gt 0) {
+        Write-Host ''
+        Write-Host '--- Recommendations ---' -ForegroundColor Cyan
+        foreach ($recommendation in $configOptions.Recommendations) { Write-Host ('  - ' + $recommendation) }
+    }
+
+    Write-Host ''
+    $answer = Read-Host 'Start EMC Launcher now? [Y/N]'
+    if ($answer -notmatch '^(?i:y|yes)$') {
+        Write-Host '[INFO] Launch cancelled. GoldFrite was not started.' -ForegroundColor Yellow
+        exit 0
+    }
+
+    [void](Start-ConfiguredLauncher -LauncherPath $state.Launcher -ModsPath $state.TargetMods -PowerShellArguments $configOptions.JavaArguments)
+}
+catch {
+    $exitCode = 1
+    Write-Host ''
+    Write-Host '[ERROR] EMC Launch Bypass stopped. GoldFrite was not started.' -ForegroundColor Red
+    Write-Host $_.Exception.Message -ForegroundColor Red
+    Write-Host ''
+    try { [void](Read-Host 'Press Enter to close') } catch { }
+}
+
+exit $exitCode
+}
