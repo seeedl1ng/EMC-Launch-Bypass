@@ -1669,6 +1669,32 @@ finally {
     }
 }
 
+function Set-LauncherConsoleUtf8 {
+    $chcpPath = Join-Path $env:SystemRoot 'System32\chcp.com'
+    if (-not (Test-Path -LiteralPath $chcpPath -PathType Leaf)) {
+        Write-Warning 'chcp.com was not found. GoldFrite will use the default console code page.'
+        return $false
+    }
+
+    try {
+        & $chcpPath 65001 > $null 2>&1
+        if ($LASTEXITCODE -ne 0) {
+            throw "chcp.com returned exit code $LASTEXITCODE."
+        }
+
+        $utf8 = [System.Text.UTF8Encoding]::new($false)
+        [Console]::InputEncoding = $utf8
+        [Console]::OutputEncoding = $utf8
+
+        Write-Host '[INFO] Console code page set to UTF-8 (65001).' -ForegroundColor Cyan
+        return $true
+    }
+    catch {
+        Write-Warning ('Could not switch the console to UTF-8: ' + $_.Exception.Message)
+        return $false
+    }
+}
+
 function Start-ConfiguredLauncher {
     param(
         [Parameter(Mandatory = $true)][string]$LauncherPath,
@@ -1712,7 +1738,8 @@ function Start-ConfiguredLauncher {
         $newOptions += ('-Dfabric.modsFolder="' + $modsFullPath + '"')
         $env:JAVA_TOOL_OPTIONS = $newOptions -join ' '
 
-        $process = Start-Process -FilePath $launcherFullPath -WorkingDirectory (Split-Path -Parent $launcherFullPath) -PassThru -ErrorAction Stop
+        [void](Set-LauncherConsoleUtf8)
+        $process = Start-Process -FilePath $launcherFullPath -WorkingDirectory (Split-Path -Parent $launcherFullPath) -NoNewWindow -PassThru -ErrorAction Stop
         Write-Host ("[OK] GoldFrite started. PID: {0}" -f $process.Id) -ForegroundColor Green
         Write-Host '[INFO] JavaArguments and fabric.modsFolder were passed through JAVA_TOOL_OPTIONS.' -ForegroundColor Cyan
     }
